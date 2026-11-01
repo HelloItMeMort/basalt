@@ -11,8 +11,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt"))
-BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / "basalt-bench"))
+EXE = ".exe" if os.name == "nt" else ""          # what the build names its programs on Windows
+ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / ("basalt" + EXE)))
+BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / ("basalt-bench" + EXE)))
 # bench's own options that share an engine flag's name
 BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu"}
 
@@ -45,7 +46,7 @@ class BenchFlags(unittest.TestCase):
         # Every flag the help lists is one the engine parser accepts; an empty or cut-short list would make the
         # per-flag test vacuous.
         flags = engine_flags()
-        parsed = set(re.findall(r'a == "(--[a-z0-9-]+)"', (ROOT / "src/program/generate.cpp").read_text()))
+        parsed = set(re.findall(r'a == "(--[a-z0-9-]+)"', (ROOT / "src/program/cli/arguments.cpp").read_text()))
         self.assertTrue(parsed)
         self.assertEqual(sorted(set(flags) - parsed), [])
         for known in ("--spec", "--kv", "--max-context", "--gpu"):
@@ -80,9 +81,13 @@ class BenchFlags(unittest.TestCase):
 
     def test_built_ins_are_minimal(self):
         cmd = self.command()
-        self.assertEqual(cmd[cmd.index("--spec") + 1], "0")
+        self.assertNotIn("--spec", cmd)
         self.assertNotIn("--kv", cmd)
         self.assertNotIn("--resident-experts", cmd)
+
+    def test_spec_zero_is_passed_when_given(self):
+        cmd = self.command("--spec", "0")
+        self.assertEqual(cmd[cmd.index("--spec") + 1], "0")
 
     def test_community_keeps_the_engine_defaults(self):
         cmd = self.command_community()

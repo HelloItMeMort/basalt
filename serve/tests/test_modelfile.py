@@ -61,6 +61,21 @@ class Derivation(Tmp):
         tok = Path(modelfile.model_config(path, str(self.engine_bin))["tokenizer"])
         self.assertEqual(tok, self.dir / "cache" / key / "tokenizer")
 
+    def test_conversation_dir_follows_the_budget(self):
+        path = self.build()
+        key = ModelFile(path).sections["meta"][2].hex()[:16]
+        conv = str(self.dir / "cache" / key / "conversations")
+
+        def args(*words):
+            return modelfile.model_config(path, str(self.engine_bin), engine_words=list(words))["args"]
+        self.assertEqual(args(), ["--model", path])
+        self.assertEqual(args("--conversation-cache-disk-mib", "0"), ["--model", path, "--conversation-cache-disk-mib", "0"])
+        self.assertEqual(args("--conversation-cache-dir", "/x"), ["--model", path, "--conversation-cache-dir", "/x"])
+        self.assertEqual(args("--conversation-cache-disk-mib", "32768"),
+                         ["--model", path, "--conversation-cache-disk-mib", "32768", "--conversation-cache-dir", conv])
+        self.assertEqual(args("--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"),
+                         ["--model", path, "--conversation-cache-disk-mib", "5", "--conversation-cache-dir", "/x"])
+
     def test_tokenizer_extracted_once_and_reused(self):
         path = self.build()
         tok = Path(modelfile.model_config(path, str(self.engine_bin))["tokenizer"])
@@ -92,7 +107,7 @@ class Peer(Tmp):
 
     def test_vision_tells_the_engine(self):
         path = self.build(vision=True)
-        (self.engine_bin.parent / "basalt-vision").write_text("")
+        (self.engine_bin.parent / modelfile.VISION_EXE).write_text("")
         cfg = modelfile.model_config(path, str(self.engine_bin), vision=True)
         self.assertIn("vision", cfg)
         self.assertIn("--vision", cfg["args"])
@@ -120,7 +135,7 @@ class Peer(Tmp):
 class Vision(Tmp):
     def test_sidecar_beside_the_engine_bin_and_sections_unpacked(self):
         path = self.build(vision=True)
-        side = self.engine_bin.parent / "basalt-vision"
+        side = self.engine_bin.parent / modelfile.VISION_EXE
         side.write_text("")
         v = modelfile.model_config(path, str(self.engine_bin), vision=True)["vision"]
         self.assertEqual(v["vision_bin"], str(side.resolve()))
@@ -130,20 +145,20 @@ class Vision(Tmp):
 
     def test_off_by_default(self):
         path = self.build(vision=True)
-        (self.engine_bin.parent / "basalt-vision").write_text("")
+        (self.engine_bin.parent / modelfile.VISION_EXE).write_text("")
         cfg = modelfile.model_config(path, str(self.engine_bin))
         self.assertNotIn("vision", cfg)
         self.assertNotIn("--vision", cfg["args"])
 
     def test_gpu_or_cpu_encoder(self):
         path = self.build(vision=True)
-        (self.engine_bin.parent / "basalt-vision").write_text("")
+        (self.engine_bin.parent / modelfile.VISION_EXE).write_text("")
         self.assertTrue(modelfile.model_config(path, str(self.engine_bin), vision="1")["vision"]["gpu"])
         self.assertFalse(modelfile.model_config(path, str(self.engine_bin), vision="cpu")["vision"]["gpu"])
 
     def test_modes_name_the_encoder(self):
         path = self.build(vision=True)
-        (self.engine_bin.parent / "basalt-vision").write_text("")
+        (self.engine_bin.parent / modelfile.VISION_EXE).write_text("")
         for mode, name in (("1", "1"), ("0", "0"), ("cpu", "cpu"), ("dynamic", "dynamic")):
             self.assertEqual(modelfile.model_config(path, str(self.engine_bin), vision=mode)["vision"]["mode"], name)
 
@@ -164,7 +179,7 @@ class Vision(Tmp):
 
     def test_error_when_the_model_has_no_projector(self):
         path = self.build(vision=False)
-        (self.engine_bin.parent / "basalt-vision").write_text("")
+        (self.engine_bin.parent / modelfile.VISION_EXE).write_text("")
         with self.assertRaisesRegex(ValueError, "projector"):
             modelfile.model_config(path, str(self.engine_bin), vision="cpu")
 
@@ -204,27 +219,30 @@ class Cli(Tmp):
     def test_vision_without_sidecar_is_a_startup_error(self):
         path = self.build(vision=True)
         err = io.StringIO()
-        with mock.patch("sys.stderr", err):
+        with mock.patch("serve.server.gpu_card_name", return_value="GeForce RTX 4090"), mock.patch("sys.stderr", err):
             e = self.run_main("--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "0", "--vision", "1")
         self.assertEqual(getattr(e, "code", None), 2)
         self.assertIn("basalt-vision", err.getvalue())
 
-    def test_vision_numbered_card_is_checked_at_startup(self):
+    def test_vision_numbered_card_needs_only_to_exist(self):
         path = self.build(vision=True)
-        (self.engine_bin.parent / "basalt-vision").write_text("")
+        (self.engine_bin.parent / modelfile.VISION_EXE).write_text("")
         base = ["--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "0"]
 
-        def plan(engine_bin, value):                     # a fake --gpu-plan: card 0 Blackwell, card 9 refused
-            if str(value) == "9":
-                raise ValueError("GPU 9 is sm_86, not sm_120")
+        def plan(engine_bin, value):                     # the engine's own choice for --gpu 0
             return {"devices": [0], "cards": [{"smi": 0}], "notes": [], "warning": None}
-        with mock.patch("serve.server.gpu_plan", side_effect=plan), mock.patch("sys.stderr", io.StringIO()) as err:
-            e = self.run_main(*base, "--vision", "9")
-        self.assertEqual(getattr(e, "code", None), 2)
-        self.assertIn("vision: GPU 9 is sm_86, not sm_120", err.getvalue())
-        with mock.patch("serve.server.gpu_plan", side_effect=plan):
-            e = self.run_main(*base, "--vision", "0")   # a visible card gets through to the Server
+        def name(index):                                 # nvidia-smi knows card 9 (an older card), not card 8
+            return None if index == 8 else "GeForce RTX 3070"
+        with mock.patch("serve.server.gpu_plan", side_effect=plan), \
+                mock.patch("serve.server.gpu_card_name", side_effect=name):
+            e = self.run_main(*base, "--vision", "9")   # a non-Blackwell card gets through to the Server
         self.assertIsInstance(e, RuntimeError)
+        with mock.patch("serve.server.gpu_plan", side_effect=plan), \
+                mock.patch("serve.server.gpu_card_name", side_effect=name), \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            e = self.run_main(*base, "--vision", "8")   # only a card that is not there fails at startup
+        self.assertEqual(getattr(e, "code", None), 2)
+        self.assertIn("vision: GPU 8 is not found by nvidia-smi", err.getvalue())
 
 
 if __name__ == "__main__":

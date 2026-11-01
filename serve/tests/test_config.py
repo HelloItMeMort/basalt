@@ -53,8 +53,8 @@ def parse(cli: list[str], cfg=None):
 
 
 def engine_parser_flags() -> dict:
-    """{flag: takes a value} for every flag the engine's argument parser in generate.cpp accepts."""
-    src = (ROOT / "src/program/generate.cpp").read_text()
+    """{flag: takes a value} for every flag the engine's argument parser accepts."""
+    src = (ROOT / "src/program/cli/arguments.cpp").read_text()
     body = src[src.index('if (a == "--help"'):]
     body = body[:body.index("--gpu-stages")]
     out = {}
@@ -144,6 +144,14 @@ class Precedence(unittest.TestCase):
         a, *_ = parse(["--cors-origin", "http://b"], {"server": {"cors-origin": ["http://a"]}})
         self.assertEqual(a.cors_origin, ["http://b"])
 
+    def test_the_addresses_to_listen_on(self):
+        self.assertEqual(parse([])[0].host, ["127.0.0.1"])              # unset is this PC only
+        two = ["--host", "127.0.0.1", "--host", "198.51.100.7"]
+        self.assertEqual(parse(two)[0].host, ["127.0.0.1", "198.51.100.7"])
+        cfg = {"server": {"host": ["127.0.0.1", "198.51.100.7"]}}
+        self.assertEqual(parse([], cfg)[0].host, ["127.0.0.1", "198.51.100.7"])
+        self.assertEqual(parse(["--host", "198.51.100.9"], cfg)[0].host, ["198.51.100.9"])
+
     def test_switch_true_and_false(self):
         self.assertTrue(parse([], {"server": {"lazy": True}})[0].lazy)
         self.assertFalse(parse([], {"server": {"lazy": False}})[0].lazy)
@@ -154,6 +162,18 @@ class Precedence(unittest.TestCase):
                                             {"engine": {"spec": 7, "max-context": 32768, "kv": "int8"}})
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
         self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
+
+    def test_route_tail_skip_config_words(self):
+        # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
+        for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):
+            _, _, file_words, _ = parse([], {"engine": {"route-tail-skip": value}})
+            self.assertEqual(file_words, words)
+        _, _, _, cli_words = parse(["--route-tail-skip", "--resident-experts"])
+        self.assertEqual(cli_words, ["--route-tail-skip", "--resident-experts"])
+
+    def test_route_prior_config_words(self):
+        _, _, file_words, _ = parse([], {"engine": {"route-prior": 1.5}})
+        self.assertEqual(file_words, ["--route-prior", "1.5"])
 
     def test_the_command_line_wins_over_the_file(self):
         # the engine reads its words in order and a later flag wins
@@ -247,17 +267,23 @@ class SamplingOptions(unittest.TestCase):
 
     def test_bad_values(self):
         for flag, bad in (("--temperature", "-1"), ("--temperature", "hot"), ("--temperature", "nan"),
-                          ("--top-p", "0"), ("--top-p", "1.5"), ("--min-p", "2"), ("--top-k", "0"),
-                          ("--top-k", "65"), ("--top-k", "2.5"), ("--presence-penalty", "-1"),
-                          ("--repetition-penalty", "0"), ("--penalty-last-n", "-1"), ("--seed", "0")):
+                          ("--top-p", "0"), ("--top-p", "1.5"), ("--min-p", "2"), ("--top-k", "-2"),
+                          ("--top-k", "2.5"), ("--presence-penalty", "inf"), ("--repetition-penalty", "0"),
+                          ("--penalty-last-n", "-1"), ("--penalty-last-n", "4097"), ("--seed", "1.5")):
             with self.assertRaises(SystemExit, msg=(flag, bad)):
                 parse([flag, bad])
         with self.assertRaises(SystemExit):
-            parse([], {"server": {"top_k": 100}})
+            parse([], {"server": {"top_k": -5}})
+
+    def test_values_the_engine_honours(self):
+        a = parse(["--top-k", "0", "--seed", "0", "--presence-penalty", "-0.5", "--penalty-last-n", "4096"])[0]
+        self.assertEqual(a.sampling_launch, {"top_k": 0, "seed": 0, "presence_penalty": -0.5, "penalty_last_n": 4096})
+        self.assertEqual(parse(["--top-k", "1000"])[0].sampling_launch, {"top_k": 1000})
 
     def test_the_model_file_check_is_the_same(self):
-        with self.assertRaisesRegex(SystemExit, "sampling.top_k=100"):
-            sampling_defaults_from_config({"sampling": {"top_k": 100}})
+        with self.assertRaisesRegex(SystemExit, "sampling.top_k=-5"):
+            sampling_defaults_from_config({"sampling": {"top_k": -5}})
+        self.assertEqual(sampling_defaults_from_config({"sampling": {"top_k": 100}}), {"top_k": 100})
 
     def test_startup_line_marks_the_source(self):
         self.assertEqual(sampling_line({"temperature": 0.8, "top_k": 20, "top_p": 0.9}, {"temperature"}, {"top_k"}),
@@ -315,6 +341,13 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(self.context(["--parallel", "4", "--max-context", "262144"],
                                       {"server": {"slot-full-context": True}}), 262144)
 
+    def test_answer_room_switch(self):
+        """On by default; off by --no-answer-room or the config's "answer-room": false (a switch on by default)."""
+        self.assertTrue(parse([])[0].answer_room)
+        self.assertFalse(parse(["--no-answer-room"])[0].answer_room)
+        self.assertFalse(parse([], {"server": {"answer-room": False}})[0].answer_room)
+        self.assertTrue(parse([], {"server": {"answer-room": True}})[0].answer_room)
+
 
 class EveryOption(unittest.TestCase):
     def sample(self, act):
@@ -337,9 +370,10 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            if name in ("api-key", "engine-bin", "grammar"):   # grammar is on by default: no-grammar differs, see test_grammar
+            # grammar and answer-room are on by default: their no- forms differ (test_grammar, test_answer_room_switch)
+            if name in ("api-key", "engine-bin", "grammar", "answer-room"):
                 continue
-            v = "localhost" if name == "host" else self.sample(act)
+            v = self.sample(act)
             if isinstance(act, argparse._AppendAction):
                 cli, cfgv = ["--" + name, "x"], ["x"]
             elif v is True:
@@ -379,9 +413,9 @@ class EveryOption(unittest.TestCase):
             check_engine_flags(file_words, known, "config")
 
     def test_the_built_engine_accepts_every_flag(self):
-        engine_bin = ROOT / "bin/basalt"
+        engine_bin = ROOT / "bin" / ("basalt" + (".exe" if os.name == "nt" else ""))
         if not engine_bin.exists():
-            self.skipTest("no built bin/basalt")
+            self.skipTest(f"no built {engine_bin}")
         missing = set(engine_parser_flags()) - (engine_flags_of(str(engine_bin)) or set())
         self.assertEqual(missing, set())
 
@@ -395,10 +429,10 @@ class ApiKey(unittest.TestCase):
 
     def test_a_network_host_from_the_config_starts_without_a_key(self):
         cfg = {"server": {"host": "0.0.0.0"}}
-        self.assertEqual(parse([], cfg)[0].host, "0.0.0.0")
+        self.assertEqual(parse([], cfg)[0].host, ["0.0.0.0"])
         a = parse(["--api-key", "k"], cfg)[0]
-        self.assertEqual((a.host, a.api_key), ("0.0.0.0", "k"))
-        self.assertEqual(parse([], {"server": {"host": "127.0.0.1"}})[0].host, "127.0.0.1")
+        self.assertEqual((a.host, a.api_key), (["0.0.0.0"], "k"))
+        self.assertEqual(parse([], {"server": {"host": "127.0.0.1"}})[0].host, ["127.0.0.1"])
 
     def test_exposed_without_key(self):
         self.assertTrue(exposed_without_key("0.0.0.0", ""))

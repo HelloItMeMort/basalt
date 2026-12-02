@@ -546,7 +546,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 full += resident.back();
             }
             // include the margin for tables, maps and driver rounding before deciding whether anything must spill: it
-            // follows the bytes the pool backs, so a small run is not charged a big card's figure
+            // follows the bytes the pool backs, so a small run is not charged a big card's figure. What the experts' own
+            // mappings cost the card is the spill plan's charge (spill.hpp), which the plan itself accounts for.
             const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) : 0);
             const uint64_t short_b = want_b > free_b ? want_b - free_b : 0;
             basalt::log::info("basalt inkling2", "card plan: %.2f GiB free; experts %.2f GiB, the slots' own %.2f GiB (%.1f MiB each), "
@@ -585,10 +586,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     for (int l = 0; l < g.n_layers; ++l) ram += (uint64_t) spill_.n_spill[(size_t) l] * stride[(size_t) l];
                     basalt::log::info("basalt inkling2",
                                       "experts: %lld of %lld in RAM (%.2f GiB, the least routed%s), %.2f GiB on the card with %.0f MiB of "
-                                      "prompt staging, so --max-context %lld fits",
+                                      "prompt staging, %.0f MiB more for mapping it under the layers, so --max-context %lld fits",
                                       (long long) spill_.spilled, (long long) g.n_layers * g.n_expert, (double) ram / (double) kGiB,
                                       rank.empty() ? ", no profile" : " by the profile", (double) spill_.device / (double) kGiB,
-                                      (double) spill_.staging / (double) kMiB, (long long) want);
+                                      (double) spill_.staging / (double) kMiB, (double) spill_.map_charge / (double) kMiB,
+                                      (long long) want);
                 }
             }
             if (req.gpus.mode == program::GpuMode::Peer && req.gpus.cards.size() > 1) {   // the second card takes the hottest of what spilled

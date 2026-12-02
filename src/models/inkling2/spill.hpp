@@ -23,6 +23,16 @@ namespace basalt::models::inkling2 {
 /// staging, which holds whatever layer copied there last.
 constexpr uint64_t kSlotGuard = 64 << 10;
 
+/// What the card gives the driver on top of the staging's own bytes, in percent of them, for mapping that staging under
+/// the layers that spilled. Each of those maps the shared granules under its kept slots, so every granule is mapped
+/// once per mapper, and the card does not share the backing between them: an RTX 5080 (Windows driver) backed a 776 MiB
+/// staging shared by 24 layers with 1.2 GiB to 1.6 GiB, and kept the difference until the ranges went. Pre-touching the
+/// staging through a scratch range of its own does not change it. A plan that counted the staging once was refused when
+/// the pool was sized. The charge is reached by `kStagingMapMappers` mappers -- one granule costs nothing extra the
+/// first time -- and a card that charges nothing for the mappings only keeps a few experts it need not have given up.
+constexpr uint64_t kStagingMapPct = 150;
+constexpr uint64_t kStagingMapMappers = 8;
+
 struct SpillPlan {
     /// [layer][expert] the expert's slot: the kept ones first in expert order, then the ones in RAM in expert order.
     /// Empty for a layer that keeps every expert.
@@ -31,7 +41,8 @@ struct SpillPlan {
     /// The (layer, expert) pairs in RAM, the most routed first: the order they left in, reversed.
     std::vector<std::pair<int32_t, int32_t>> ram;
     uint64_t staging = 0;           ///< bytes of the shared staging allocation (0: nothing leaves)
-    uint64_t device = 0;            ///< device bytes of every layer's experts, the staging included
+    uint64_t map_charge = 0;        ///< what mapping that staging under the spilled layers costs the card on top of its bytes
+    uint64_t device = 0;            ///< device bytes of every layer's experts: the staging and its mapping charge included
     uint64_t full = 0;              ///< what they take with every expert on the card (each layer's resident bytes)
     int64_t spilled = 0;            ///< experts in RAM, over all layers
     bool any() const { return spilled > 0; }

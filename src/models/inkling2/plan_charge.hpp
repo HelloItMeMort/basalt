@@ -22,7 +22,8 @@ constexpr uint64_t kSharedFixedMiB = 768;
 /// The batch-width scratch above it at kPlanBatchRows rows (the zero-spill slab and the window buffers, #703).
 constexpr uint64_t kSharedBatchSlabMiB = 128;
 /// The VMM margin: the tables and maps for what VMM backs, plus the driver's rounding. 2% of the mapped bytes over the
-/// base, never above the maximum.
+/// base, never above the maximum. It follows the pool; what the experts' own mappings cost the card is the spill plan's
+/// `map_charge` (spill.hpp), which follows the bytes it maps under the layers.
 constexpr uint64_t kVmmMarginBaseMiB = 16;
 constexpr uint64_t kVmmMarginMaxMiB = 128;
 constexpr uint64_t kVmmMarginDivisor = 50;

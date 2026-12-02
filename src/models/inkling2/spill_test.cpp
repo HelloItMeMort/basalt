@@ -32,13 +32,15 @@ int main() {
         for (int e = 0; e < E; ++e) rank.emplace_back(l, e);
     std::string err;
     SpillPlan p;
-    expect(plan_spill(L, E, stride, gran, rank, 0, -1, p, err) && !p.any() && p.device == p.full && p.staging == 0, "no need, no spill");
+    expect(plan_spill(L, E, stride, gran, rank, 0, -1, p, err) && !p.any() && p.device == p.full && p.staging == 0 && p.map_charge == 0,
+           "no need, no spill");
     for (auto& s : p.slot) expect(s.empty(), "no slot maps without a spill");
 
     const uint64_t need = 100ull << 20;
     expect(plan_spill(L, E, stride, gran, rank, need, -1, p, err), "a need the experts cover");
     expect(p.any() && p.full >= p.device + need, "the bytes freed cover the need");
-    expect(p.n_spill[3] > 0 && p.n_spill[0] == 0, "the coldest (last ranked) layer gives up first");
+    expect(p.n_spill[3] > 0, "the coldest (last ranked) layer gives up first");
+    expect(p.n_spill[3] >= p.n_spill[0], "the cold layers give up at least as much as the hot ones");
     for (int l = 0; l < L; ++l) {
         if (p.slot[(size_t) l].empty()) {
             expect(p.n_spill[(size_t) l] == 0, "a layer with no map keeps all");
@@ -58,13 +60,25 @@ int main() {
         const uint64_t own = ((uint64_t) keep * stride[(size_t) l] + gran - 1) / gran * gran;
         expect(own + p.staging >= (uint64_t) E * stride[(size_t) l] + kSlotGuard, "the staging covers the RAM slots and the guard");
     }
+    // the card gives bytes for mapping the shared staging under the layers that spilled: the plan frees them with it
+    uint64_t expert_bytes = 0, mappers = 0;
+    for (int l = 0; l < L; ++l)
+        if (p.slot[(size_t) l].empty())
+            expert_bytes += (uint64_t) E * stride[(size_t) l];
+        else {
+            ++mappers;
+            expert_bytes += ((uint64_t) (E - p.n_spill[(size_t) l]) * stride[(size_t) l] + gran - 1) / gran * gran;
+        }
+    expect(mappers > 1 && p.map_charge > 0 && p.map_charge <= p.staging * kStagingMapPct / 100,
+           "mapping the staging under several layers is charged, up to the measured figure");
+    expect(p.device == expert_bytes + p.staging + p.map_charge, "the plan's card bytes include the mapping charge");
     // the diagnostic cap: at most `keep` experts stay
     expect(plan_spill(L, E, stride, gran, rank, 0, 40, p, err) && L * E - p.spilled <= 40, "the keep cap");
     // no profile: the highest numbered experts of every layer in turn
     expect(plan_spill(L, E, stride, gran, {}, 0, L * E - 8, p, err) && p.n_spill[0] == 2 && p.n_spill[3] == 2, "no profile: turns");
     // looped visit counts without a profile: single-visit layers spill before looped layers; a profile keeps its own order
     const std::vector<int> visits = {1, 1, 1, 3};
-    expect(plan_spill(L, E, stride, gran, rank, need, -1, p, err, visits) && p.n_spill[3] > 0 && p.n_spill[0] == 0,
+    expect(plan_spill(L, E, stride, gran, rank, need, -1, p, err, visits) && p.n_spill[3] > 0 && p.n_spill[3] >= p.n_spill[0],
            "visits with profile: the profile's own cold order stands");
     expect(plan_spill(L, E, stride, gran, {}, 0, L * E - 9, p, err, visits) &&
                p.n_spill[0] == 3 && p.n_spill[1] == 3 && p.n_spill[2] == 3 && p.n_spill[3] == 0,
@@ -127,7 +141,7 @@ int main() {
                 for (int64_t cap = tl * te - 1; cap >= 0 && ok; --cap) {
                     SpillPlan s;
                     plan_spill(tl, te, st, gran, profile ? pr : std::vector<std::pair<int32_t, int32_t>>{}, 0, cap, s, err);
-                    uint64_t d = 0, staging = 0;
+                    uint64_t d = 0, staging = 0, mappers = 0;
                     for (int l = 0; l < tl; ++l) {
                         const uint64_t all = (uint64_t) te * st[(size_t) l];
                         if (!s.n_spill[(size_t) l]) {
@@ -137,8 +151,11 @@ int main() {
                         const uint64_t own = ((uint64_t) (te - s.n_spill[(size_t) l]) * st[(size_t) l] + gran - 1) / gran * gran;
                         d += own;
                         staging = std::max(staging, (all + kSlotGuard + gran - 1) / gran * gran - own);
+                        ++mappers;
                     }
-                    ok = s.spilled >= tl * te - cap && s.staging == staging && s.device == d + staging;
+                    const uint64_t pct = mappers > 1 ? std::min(kStagingMapPct, kStagingMapPct * (mappers - 1) / kStagingMapMappers) : 0;
+                    ok = s.spilled >= tl * te - cap && s.staging == staging && s.map_charge == staging * pct / 100 &&
+                         s.device == d + staging + s.map_charge;
                 }
         }
         expect(ok, "the running device bytes and staging match the sum over every layer at every step");
@@ -165,7 +182,7 @@ int main() {
             const bool ok_a = plan_spill(L, E, stride, gran, rank, need_b, -1, a, err, {}, res);
             const bool ok_b = plan_spill(L, E, stride, gran, rank, need_b, -1, b, err);
             if (!ok_a) continue;
-            uint64_t mapped = a.staging;
+            uint64_t mapped = a.staging + a.map_charge;
             for (int l = 0; l < L; ++l)
                 mapped += a.n_spill[(size_t) l] ? ((uint64_t) (E - a.n_spill[(size_t) l]) * stride[(size_t) l] + gran - 1) / gran * gran
                                                 : res[(size_t) l];

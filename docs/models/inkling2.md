@@ -52,8 +52,10 @@ the text model.
   encoder's modules), each slot's own buffers, and what the slots share: 768 MiB for the prompt path and the kernels'
   books, the batch-width scratch (128 MiB at a window of 320 rows, scaled down to the rows a lone slot can hold), the
   drafter's tap and the sampler's list, plus a VMM margin of 16 MiB and 2% of the bytes the pool backs, capped at
-  128 MiB. Lowering `--vram-reserve-mib` trades the spare for context one for one, and a context refused for want of
-  room names the largest one that fits.
+  128 MiB. Experts planned into RAM share one prompt staging, which every layer that spilled maps under its kept slots,
+  and the plan charges up to 150% of that staging's bytes for the mappings: an RTX 5080 (Windows driver) gave the driver
+  near double a 776 MiB staging and kept it until the ranges went. Lowering `--vram-reserve-mib` trades the spare for
+  context one for one, and a context refused for want of room names the largest one that fits.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows

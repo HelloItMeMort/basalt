@@ -57,8 +57,9 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
     const auto own = [&](int l) { return round_up((uint64_t) (n_expert - out.n_spill[(size_t) l]) * stride[(size_t) l], gran); };
     const auto tail = [&](int l) { return round_up((uint64_t) n_expert * stride[(size_t) l] + kSlotGuard, gran) - own(l); };
     // each pair changes only its own layer's bytes, and a layer's tail only grows as it gives experts up (its own bytes
-    // shrink), so the layers' bytes are a running sum and the staging a running maximum
-    uint64_t layers_b = out.full;
+    // shrink), so the layers' bytes are a running sum, the staging a running maximum, and the mappers -- the layers that
+    // map the shared staging under their kept slots -- a running count
+    uint64_t layers_b = out.full, mappers = 0;
     bool met = false;
     for (const auto& [l, e] : order) {
         const size_t at = (size_t) l * n_expert + e;
@@ -67,12 +68,17 @@ bool plan_spill(int n_layers, int n_expert, const std::vector<uint64_t>& stride,
             return false;
         }
         away[at] = 1;
+        if (!out.n_spill[(size_t) l]) ++mappers;   // this layer starts mapping the shared staging
         layers_b -= out.n_spill[(size_t) l] ? own(l) : kept_b(l);
         ++out.n_spill[(size_t) l];
         ++out.spilled;
         layers_b += own(l);
         out.staging = std::max(out.staging, tail(l));
-        out.device = layers_b + out.staging;
+        // every layer that spilled maps the shared staging under its kept slots, and the card backs those mappings
+        // again as the mappers pile up (kStagingMapPct): the plan frees those bytes too, or the pool is refused at the load
+        const uint64_t pct = mappers > 1 ? std::min(kStagingMapPct, kStagingMapPct * (mappers - 1) / kStagingMapMappers) : 0;
+        out.map_charge = out.staging * pct / 100;
+        out.device = layers_b + out.staging + out.map_charge;
         if (out.full >= out.device + need && (keep < 0 || total - out.spilled <= keep)) {
             met = true;
             break;

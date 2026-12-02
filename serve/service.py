@@ -90,10 +90,17 @@ class Service:
     def model_entry(self) -> dict:
         """This model's row in /v1/models."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
-        return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
+        ctx = self.engine.max_context
+        return {"id": self.model, "object": "model", "name": self.model, "display_name": self.model,
+                "created": int(self.started_at), "owned_by": "basalt",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context},
+                "context_length": ctx,
+                "context_window": ctx,
+                "max_context_length": ctx,
+                "max_input_tokens": ctx,
+                "max_model_len": ctx,
+                "meta": {"n_ctx": ctx},
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
